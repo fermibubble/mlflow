@@ -8,6 +8,7 @@ import TileCard from "@site/src/components/TileCard"
 import DAGLoop from "@site/src/components/DAGLoop"
 import { Brain, RefreshCw, Target, Users, ChartBar, GitBranch, Shield, Database, Settings } from "lucide-react"
 import ImageBox from "@site/src/components/ImageBox"
+import { APILink } from "@site/src/components/APILink"
 
 # Judge Alignment: Teaching AI to Match Human Preferences
 
@@ -288,40 +289,91 @@ This approach is efficient when you have pre-labeled data from:
 
 ## Testing Alignment Effectiveness
 
-Validate that alignment improved your judge:
+Check the aligned judge against human labels it did not see during alignment. Traces passed to `align()` make the aligned judge look better than it is.
+
+The scorer below runs a judge on each trace and compares its rating with the human feedback of the same name. It logs three feedbacks:
+
+- `agrees_with_human`: the judge gave the same rating as the human.
+- `false_pass`: logged on traces the human rated below "good". True when the judge rated them "good" or better, so a release gate built on this judge would let them through.
+- `false_fail`: logged on traces the human rated "good" or better. True when the judge rated them lower.
+
+Because `false_pass` and `false_fail` are only logged on the traces they apply to, their means are the two error rates.
 
 ```python
-def test_alignment_improvement(original_judge, aligned_judge, test_traces: list) -> dict:
-    """Compare judge performance before and after alignment."""
+from mlflow.entities import AssessmentSourceType, Feedback
+from mlflow.genai.scorers import scorer
 
-    original_correct = 0
-    aligned_correct = 0
+PASSING = {"excellent", "good"}  # Ratings that count as a pass
 
-    for trace in test_traces:
-        # Get human ground truth from trace assessments
-        feedbacks = trace.search_assessments(type="feedback")
-        human_feedback = next((f for f in feedbacks if f.source.source_type == "HUMAN"), None)
 
-        if not human_feedback:
-            continue
+def human_label(trace, name):
+    return next(
+        (
+            feedback.value
+            for feedback in trace.search_assessments(name=name, type="feedback")
+            if feedback.source.source_type == AssessmentSourceType.HUMAN
+        ),
+        None,
+    )
 
-        # Get judge evaluations
-        original_eval = original_judge(trace=trace)
-        aligned_eval = aligned_judge(trace=trace)
 
-        # Check agreement with human
-        if original_eval.value == human_feedback.value:
-            original_correct += 1
-        if aligned_eval.value == human_feedback.value:
-            aligned_correct += 1
+def agreement_scorer(judge):
+    @scorer(name="agreement")
+    def agreement(trace) -> list[Feedback]:
+        root = trace.data.spans[0]
+        verdict = judge(inputs=root.inputs, outputs=root.outputs).value
+        human = human_label(trace, judge.name)
+        feedbacks = [Feedback(name="agrees_with_human", value=verdict == human)]
+        if human in PASSING:
+            feedbacks.append(Feedback(name="false_fail", value=verdict not in PASSING))
+        else:
+            feedbacks.append(Feedback(name="false_pass", value=verdict in PASSING))
+        return feedbacks
 
-    total = len(test_traces)
-    return {
-        "original_accuracy": original_correct / total,
-        "aligned_accuracy": aligned_correct / total,
-        "improvement": (aligned_correct - original_correct) / total,
-    }
+    return agreement
+
+
+# Hold out traces that were not used for alignment, and keep the ones a human labeled
+alignment_ids = {trace.info.trace_id for trace in traces_for_alignment}
+test_traces = [
+    trace
+    for trace in mlflow.search_traces(experiment_ids=[experiment_id], return_type="list")
+    if trace.info.trace_id not in alignment_ids
+]
+labeled = [trace for trace in test_traces if human_label(trace, initial_judge.name) is not None]
+print(f"Coverage: {len(labeled)} of {len(test_traces)} traces have a human label")
+
+original = mlflow.genai.evaluate(data=labeled, scorers=[agreement_scorer(initial_judge)])
+aligned = mlflow.genai.evaluate(data=labeled, scorers=[agreement_scorer(aligned_judge)])
+
+result = mlflow.genai.compare_evaluations(
+    candidate_run_id=aligned.run_id, baseline_run_id=original.run_id
+)
+summary = result.summary().set_index("scorer")
+print(
+    summary.loc[
+        ["agrees_with_human", "false_pass", "false_fail"],
+        ["n_paired", "baseline_mean", "candidate_mean", "diff", "p_value"],
+    ]
+)
 ```
+
+For 30 labeled traces, 10 of which a human rated below "good", the output looks like this:
+
+```
+Coverage: 30 of 35 traces have a human label
+                   n_paired  baseline_mean  candidate_mean      diff   p_value
+scorer
+agrees_with_human        30            0.3        0.933333  0.633333  0.000004
+false_pass               10            0.6        0.100000 -0.500000  0.062500
+false_fail               20            0.1        0.050000 -0.050000  1.000000
+```
+
+How to read it:
+
+- **Agreement** improved from 0.30 to 0.93. Both runs scored the same traces, so <APILink fn="mlflow.genai.compare_evaluations" /> pairs them and uses McNemar's test. See [Comparing Evaluation Runs](/genai/eval-monitor/comparing-evaluation-runs).
+- **False pass rate** is the number to watch if the judge gates releases: here the aligned judge lets 1 in 10 human failures through instead of 6 in 10. With only 10 failures the change is not yet significant (p = 0.06), so label more failing traces before relying on it. `n_paired` shows how many traces each rate is based on.
+- **Coverage**: the numbers describe the labeled traces only. If few traces are labeled, they may not represent the traces the judge will score.
 
 ## Next Steps
 
