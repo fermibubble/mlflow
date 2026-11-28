@@ -106,7 +106,13 @@ def _load_eval_rows(run_id: str) -> list[_EvalRow]:
                 isinstance(assessment, Feedback)
                 and assessment.valid is not False
                 # A trace can be evaluated by several runs. Exclude feedback from other runs.
-                and assessment.run_id in (None, run_id)
+                # The SQL store returns evaluation feedback with run_id None and the run only
+                # in its metadata, so check both.
+                and (
+                    assessment.run_id
+                    or (assessment.metadata or {}).get(AssessmentMetadataKey.SOURCE_RUN_ID)
+                )
+                in (None, run_id)
             ):
                 if assessment.error is None:
                     feedbacks[assessment.name].append(assessment)

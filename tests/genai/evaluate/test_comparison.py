@@ -579,6 +579,35 @@ def test_compare_evaluations_pairs_on_inputs_when_request_ids_differ():
     )
 
 
+def test_compare_evaluations_of_the_same_traces_keeps_each_runs_feedback():
+    # Both runs log their feedback on the same traces, so each run must only read its own.
+    for i in range(10):
+        with mlflow.start_span(f"request_{i}") as span:
+            span.set_inputs({"question": f"question {i}"})
+            span.set_outputs({"answer": i})
+    mlflow.flush_trace_async_logging()
+    traces = mlflow.search_traces(return_type="list")
+
+    @scorer(name="agrees")
+    def baseline_agrees(outputs) -> bool:
+        return outputs["answer"] < 3
+
+    @scorer(name="agrees")
+    def candidate_agrees(outputs) -> bool:
+        return outputs["answer"] < 9
+
+    baseline_run_id = mlflow.genai.evaluate(data=traces, scorers=[baseline_agrees]).run_id
+    candidate_run_id = mlflow.genai.evaluate(data=traces, scorers=[candidate_agrees]).run_id
+
+    result = mlflow.genai.compare_evaluations(candidate_run_id, baseline_run_id, log_results=False)
+
+    agrees = result.scorers["agrees"]
+    assert agrees.n_paired == 10
+    assert agrees.baseline_mean == pytest.approx(0.3)
+    assert agrees.candidate_mean == pytest.approx(0.9)
+    assert agrees.method == "mcnemar_exact"
+
+
 @pytest.mark.parametrize(
     ("baseline_values", "candidate_values", "expected_binary"),
     [
